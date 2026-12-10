@@ -2442,6 +2442,10 @@ function newLive(type) {
     splits: [],               // tempo em movimento acumulado ao completar cada km
     autoPause: state.settings.autoPause !== false,
     rejected: 0, jumpStreak: 0,
+    lastFixTs: 0,             // horário (do GPS) da última leitura processada
+    resumeTapAt: now,         // leituras mais antigas que isso pertencem à pausa: são ignoradas
+    // diagnóstico (aparece no resumo): leituras, quantas com a tela apagada, maior buraco sem sinal
+    stats: { fixes: 0, hiddenFixes: 0, lateFixes: 0, dropped: 0, maxGapMs: 0 },
   };
 }
 
@@ -2473,19 +2477,53 @@ function addRoutePoint(p, now) {
   curSeg().push([+p[0].toFixed(6), +p[1].toFixed(6), Math.round(mov), Math.round(g.distance)]);
 }
 
+/* Horário de uma leitura do GPS.
+   Com a tela apagada, o Android continua lendo o GPS, mas o app pode receber as
+   leituras atrasadas e todas de uma vez (em "rajada") quando volta a rodar. Se o
+   app usasse o relógio do momento em que a leitura CHEGA, pontos de vários minutos
+   pareceriam ter acontecido no mesmo segundo: o filtro de "salto impossível"
+   descartaria todos e aquele pedaço do caminho sumiria. Por isso usamos o horário
+   em que o GPS mediu a posição (pos.timestamp / loc.time). */
+function fixTime(pos) {
+  const wall = Date.now(), t = Number(pos && pos.timestamp);
+  if (!isFinite(t) || t <= 0 || t > wall + 2000 || wall - t > 15 * 60000) return wall;   // sem horário confiável
+  return wall - t < 2500 ? wall : t;   // leitura recente: relógio do app (como antes); atrasada: horário do GPS
+}
+
+// Atualização da tela e do mapa agrupada: numa rajada de centenas de leituras,
+// redesenha uma vez só em vez de centenas (e nada enquanto a tela está apagada).
+let liveRefreshTimer = null;
+function scheduleLiveRefresh() {
+  if (document.hidden) return;
+  if (liveRefreshTimer) return;
+  liveRefreshTimer = setTimeout(() => { liveRefreshTimer = null; updateLiveUI(); updateLiveMap(); }, 120);
+}
+
 /* Cada leitura do GPS passa por aqui.
    Filtros: precisão ruim → ignora; salto impossível → ignora;
    movimento menor que o "tremido" do GPS → considera parado. */
 function onPosition(pos) {
-  const c = pos.coords, now = Date.now();
+  const c = pos.coords, now = fixTime(pos);
+  const g = gpsLive;
+  if (g) {
+    // leitura repetida, fora de ordem, ou de antes do "Retomar": ignora
+    if ((g.lastFixTs && now <= g.lastFixTs) || now < (g.resumeTapAt || 0) - 1000) { if (g.stats) g.stats.dropped++; return; }
+    if (g.stats && g.status !== 'paused') {
+      const s = g.stats;
+      if (g.lastFixTs && !g.waiting) s.maxGapMs = Math.max(s.maxGapMs, now - g.lastFixTs);
+      s.fixes++;
+      if (document.hidden) s.hiddenFixes++;
+      if (Date.now() - now >= 2500) s.lateFixes++;
+    }
+    g.lastFixTs = now;
+  }
   gpsLastFix = { lat: c.latitude, lng: c.longitude, acc: c.accuracy, t: now };
   gpsWarnedNoSignal = false;
-  const g = gpsLive;
   if (!g) return;
-  updateLiveMarker();
+  if (!document.hidden) updateLiveMarker();
   portalTick(now);               // Portais: contagem e prazo também a cada ponto (app em segundo plano)
-  if (g.status === 'paused') { updateLiveUI(); return; }
-  if (c.accuracy > CONFIG.GPS.MAX_ACCURACY) { g.rejected++; updateLiveUI(); return; }
+  if (g.status === 'paused') { scheduleLiveRefresh(); return; }
+  if (c.accuracy > CONFIG.GPS.MAX_ACCURACY) { g.rejected++; scheduleLiveRefresh(); return; }
 
   const p = [c.latitude, c.longitude];
   if (g.waiting) {               // primeira leitura boa: o cronômetro começa agora
@@ -2496,7 +2534,7 @@ function onPosition(pos) {
     g.anchor = [p[0], p[1], now];
     addRoutePoint(p, now);
     portalOnFix(p[0], p[1], c.accuracy, now);
-    updateLiveUI(); updateLiveMap();
+    scheduleLiveRefresh();
     return;
   }
 
@@ -2511,14 +2549,13 @@ function onPosition(pos) {
       g.anchor = [p[0], p[1], now];
       g.segments.push([]);
       addRoutePoint(p, now);
-      updateLiveMap();
     }
-    updateLiveUI();
+    scheduleLiveRefresh();
     return;
   }
   g.jumpStreak = 0;
 
-  if (d < Math.max(CONFIG.GPS.MIN_STEP, c.accuracy * 0.5)) { portalOnFix(p[0], p[1], c.accuracy, now); updateLiveUI(); return; } // parado / ruído
+  if (d < Math.max(CONFIG.GPS.MIN_STEP, c.accuracy * 0.5)) { portalOnFix(p[0], p[1], c.accuracy, now); scheduleLiveRefresh(); return; } // parado / ruído
 
   if (g.status === 'autopaused') {               // voltou a se mexer
     g.status = 'running'; g.resumeAt = now;
@@ -2530,7 +2567,7 @@ function onPosition(pos) {
   g.lastMovedAt = now;
   addRoutePoint(p, now);
   portalOnFix(p[0], p[1], c.accuracy, now);
-  updateLiveUI(); updateLiveMap();
+  scheduleLiveRefresh();
 }
 
 function onGeoError(err) {
@@ -2588,7 +2625,9 @@ function gpsTick() {
   const g = gpsLive;
   if (!g) { stopTicker(); return; }
   const now = Date.now();
-  checkAutoPause(now);
+  // No APK a auto-pausa é decidida a cada leitura, pelo horário do GPS (onNativeLocation):
+  // com a tela apagada as leituras podem chegar atrasadas e o relógio enganaria.
+  if (!IS_NATIVE || gpsWatchId === 'dev') checkAutoPause(now);
   // Watchdog: sem leitura há muito tempo → reinicia o watchPosition
   const lastT = gpsLastFix ? gpsLastFix.t : g.startedAt;
   if (g.status !== 'paused' && !document.hidden && gpsWatchId !== null &&
@@ -2712,6 +2751,7 @@ function resumeDungeon() {
   const g = gpsLive;
   if (curSeg().length) g.segments.push([]);   // novo trecho: não liga o que andou pausado
   g.status = 'running'; g.waiting = true; g.resumeAt = null; g.anchor = null; g.lastMovedAt = Date.now();
+  g.resumeTapAt = Date.now();
   if (gpsWatchId === null) startWatch();
   requestWakeLock(); startTicker(); saveLive();
   refreshControls(); updateLiveUI();
@@ -2746,6 +2786,7 @@ function saveFinishedActivity() {
     rest: restM >= 50 ? { m: Math.round(restM), ms: Math.round(g.movingMs - lastCum) } : null,
     xp: 0,
     ...(portalSummary ? { portal: portalSummary } : {}),
+    ...(g.stats ? { gps: { ...g.stats, rejected: g.rejected || 0 } } : {}),
   };
   const routes = loadRoutes();
   routes[act.id] = simplifyRoute(g.segments, g.distance);
@@ -3059,6 +3100,7 @@ function renderActivityDetail(id) {
       <div class="rec"><span class="k">Total</span><span class="v">${fmtDuration(x.elapsedMs)}</span></div>
     </div>
     <div class="xp-earned">${icon('spark')} +${x.xp} XP GANHOS</div>
+    ${x.gps ? `<p class="info gps-diag">${icon('pin')} GPS: ${x.gps.fixes.toLocaleString('pt-BR')} leituras${IS_NATIVE ? ` · ${x.gps.hiddenFixes.toLocaleString('pt-BR')} com a tela apagada` : ''} · maior intervalo sem leitura: ${fmtDuration(x.gps.maxGapMs)}</p>` : ''}
     ${x.portal ? portalResultHtml(x.portal) : ''}
     <div class="map-wrap"><div class="map small" id="route-map"></div></div>
   </section>
@@ -3266,7 +3308,11 @@ function liveBannerHtml() {
    reinicia o GPS e avisa que o trecho perdido será ligado em linha reta. */
 document.addEventListener('visibilitychange', () => {
   if (!gpsLive) return;
-  if (IS_NATIVE) { if (document.hidden) saveLive(); else updateLiveUI(); return; }   // APK: o GPS seguiu rodando
+  if (IS_NATIVE) {                                   // APK: o GPS seguiu rodando
+    if (document.hidden) saveLive();
+    else { updateLiveMarker(); updateLiveUI(); updateLiveMap(); }
+    return;
+  }
   if (document.hidden) { gpsHiddenAt = Date.now(); saveLive(); return; }
   if (gpsLive.status === 'paused') return;
   requestWakeLock();
@@ -3312,18 +3358,16 @@ let nativeSwapping = false;   // trocando o watcher para atualizar a notificaç�
 let nativeNotifKey = '';      // texto atual da notificação fixa
 let nativeNotifAt = 0;
 
-// Texto da notificação fixa: "Dungeon em andamento · 2,4 km"
+// Texto da notificação fixa. Ele é definido uma vez, ao ligar o GPS: para mudar o
+// texto o plugin precisa trocar o "watcher", o que reinicia o GPS — e com a tela
+// apagada isso fazia o app perder leituras. Por isso a notificação não mostra km.
 function nativeNotifContent() {
   const g = gpsLive;
-  const km = g ? (Math.floor(g.distance / 100) / 10).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : '0,0';
-  const title = `Dungeon em andamento · ${km} km`;
+  const title = 'Dungeon em andamento';
   const msg = !g ? 'Toque para abrir o SISTEMA'
-    : g.status === 'paused' ? 'Pausada — toque para voltar ao SISTEMA'
-    : g.status === 'autopaused' ? 'Auto-pausa — você está parado'
-    : g.waiting ? 'Procurando sinal GPS…'
+    : g.portal && g.portal.status === 'active' ? `${portalTitle(g.portal)} · rastreando — pode bloquear a tela`
     : 'Rastreando — pode bloquear a tela';
-  const pm = portalNotifText(g) || msg;      // com portal: "Portal C · faltam 800 m · 9 min"
-  return { title, msg: pm, key: title + '|' + pm };
+  return { title, msg, key: title + '|' + msg };
 }
 
 // Liga o watcher do plugin. Também é usado para trocar o texto da notificação:
@@ -3366,12 +3410,12 @@ function stopNativeWatch() {
 function onNativeLocation(loc, err) {
   if (err) { onNativeError(err); return; }
   if (!loc) return;
-  // Com a tela bloqueada os timers podem atrasar: a auto-pausa e o salvamento
-  // também são checados a cada ponto recebido.
-  if (gpsLive) checkAutoPause(Date.now());
-  onPosition({ coords: { latitude: loc.latitude, longitude: loc.longitude, accuracy: loc.accuracy } });
+  // Usa o horário em que o GPS mediu a posição (loc.time): com a tela apagada as
+  // leituras podem chegar atrasadas, e a auto-pausa e a distância precisam do tempo real.
+  const pos = { coords: { latitude: loc.latitude, longitude: loc.longitude, accuracy: loc.accuracy }, timestamp: loc.time };
+  if (gpsLive) checkAutoPause(fixTime(pos));
+  onPosition(pos);
   if (gpsLive && Date.now() - (gpsLive.savedAt || 0) > CONFIG.GPS.SAVE_EVERY_MS) saveLive();
-  maybeUpdateNativeNotif();
 }
 
 function onNativeError(err) {
@@ -3380,12 +3424,8 @@ function onNativeError(err) {
   else onGeoError({ code: 2 });
 }
 
-// Atualiza a notificação quando o km (de 100 em 100 m) ou o estado mudar
-function maybeUpdateNativeNotif() {
-  if (!IS_NATIVE || !gpsLive || gpsWatchId === null || nativeSwapping) return;
-  const n = nativeNotifContent();
-  if (n.key !== nativeNotifKey && Date.now() - nativeNotifAt > 8000) startNativeWatch();
-}
+// A notificação fixa não é mais atualizada durante a Dungeon (ver nativeNotifContent).
+function maybeUpdateNativeNotif() { /* intencionalmente vazio */ }
 
 /* ---------- permissões (pedidas na hora de entrar na Dungeon) ---------- */
 let nativeNotifAsked = false;
